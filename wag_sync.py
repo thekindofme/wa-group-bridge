@@ -353,6 +353,13 @@ def write_group(data, out_dir, wa_root, copy_media=True):
     os.makedirs(out_dir, mode=0o700, exist_ok=True)
     if os.path.islink(out_dir) or os.path.islink(os.path.dirname(out_dir)):
         raise ValueError("output root and group directory must not be symlinks")
+    # Older releases created directories with the caller's umask. Restrict the
+    # entire group, including attachments that do not need to be recopied.
+    group_fd = os.open(out_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        os.fchmod(group_fd, 0o700)
+    finally:
+        os.close(group_fd)
     final = os.path.join(out_dir, "group.sqlite")
     fd, tmp = tempfile.mkstemp(prefix=".group-", dir=out_dir)
     os.close(fd)

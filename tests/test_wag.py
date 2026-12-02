@@ -115,6 +115,7 @@ class WagTest(unittest.TestCase):
 
     def test_snapshot_and_attachments_are_owner_only(self):
         group = os.path.join(self.out, "test")
+        self.assertEqual(os.stat(group).st_mode & 0o777, 0o700)
         for path in (os.path.join(group, "group.sqlite"),
                      os.path.join(group, "media", "a", "pic.jpg")):
             self.assertEqual(os.stat(path).st_mode & 0o777, 0o600)
