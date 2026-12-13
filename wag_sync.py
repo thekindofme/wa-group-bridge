@@ -13,11 +13,15 @@ run never leaves a half-written database behind.
 """
 import argparse
 import base64
+import errno
 import json
 import os
 import re
 import shutil
 import sqlite3
+import stat
+import tempfile
+from contextlib import ExitStack
 import sys
 import time
 
@@ -284,53 +288,117 @@ CREATE VIRTUAL TABLE messages_fts USING fts5(
 """
 
 
+def copy_group_media(wa_root, out_dir, jid, path, copy_media):
+    """Walk both trees using directory handles. Never follow attachment symlinks."""
+    if not path:
+        return None, 0
+    parts = path.split("/")
+    if parts[:2] != ["Media", jid] or len(parts) < 3 or any(
+            part in ("", ".", "..") for part in parts):
+        return None, 0
+    relative = parts[2:]
+    dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    with ExitStack() as stack:
+        def directory(name, parent=None, create=False):
+            if create:
+                try:
+                    os.mkdir(name, 0o700, dir_fd=parent)
+                except FileExistsError:
+                    pass
+            fd = os.open(name, dir_flags, dir_fd=parent)
+            stack.callback(os.close, fd)
+            return fd
+
+        try:
+            source = directory(wa_root)
+            for part in ["Message", *parts[:-1]]:
+                source = directory(part, source)
+            src = stack.enter_context(os.fdopen(os.open(relative[-1], os.O_RDONLY |
+                os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=source), "rb"))
+            if not stat.S_ISREG(os.fstat(src.fileno()).st_mode):
+                return None, 0
+            dest = directory(out_dir)
+            for part in ["media", *relative[:-1]]:
+                dest = directory(part, dest, create=copy_media)
+            try:
+                existing = os.stat(relative[-1], dir_fd=dest, follow_symlinks=False)
+            except FileNotFoundError:
+                existing = None
+            name = os.path.join("media", *relative)
+            if existing and stat.S_ISREG(existing.st_mode) and existing.st_size == os.fstat(src.fileno()).st_size:
+                return name, 0
+            if not copy_media:
+                return None, 0
+            tmp = ".wag-" + os.urandom(16).hex()
+            fd = os.open(tmp, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600, dir_fd=dest)
+            try:
+                with os.fdopen(fd, "wb") as target:
+                    shutil.copyfileobj(src, target)
+                os.replace(tmp, relative[-1], src_dir_fd=dest, dst_dir_fd=dest)
+            finally:
+                try:
+                    os.unlink(tmp, dir_fd=dest)
+                except FileNotFoundError:
+                    pass
+            return name, 1
+        except (FileNotFoundError, NotADirectoryError):
+            return None, 0
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                return None, 0
+            raise
+
+
 def write_group(data, out_dir, wa_root, copy_media=True):
-    os.makedirs(out_dir, exist_ok=True)
+    os.makedirs(out_dir, mode=0o700, exist_ok=True)
+    if os.path.islink(out_dir) or os.path.islink(os.path.dirname(out_dir)):
+        raise ValueError("output root and group directory must not be symlinks")
+    # Older releases created directories with the caller's umask. Restrict the
+    # entire group, including attachments that do not need to be recopied.
+    group_fd = os.open(out_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        os.fchmod(group_fd, 0o700)
+    finally:
+        os.close(group_fd)
     final = os.path.join(out_dir, "group.sqlite")
-    tmp = final + ".tmp"
-    if os.path.exists(tmp):
-        os.remove(tmp)
-    db = sqlite3.connect(tmp)
-    db.executescript(OUT_SCHEMA)
-    by_stanza = {m["stanza"]: m["id"] for m in data["messages"] if m["stanza"]}
-    media_dir = os.path.join(out_dir, "media")
-    copied = 0
-    for m in data["messages"]:
-        media_file = None
-        if m["media_path"]:
-            src_file = os.path.join(wa_root, "Message", m["media_path"])
-            rel = m["media_path"].split("/", 2)[2]  # drop 'Media/<jid>/'
-            dest = os.path.join(media_dir, rel)
-            if os.path.isfile(src_file):
-                if copy_media and (not os.path.exists(dest)
-                                   or os.path.getsize(dest) != os.path.getsize(src_file)):
-                    os.makedirs(os.path.dirname(dest), exist_ok=True)
-                    shutil.copy2(src_file, dest)
-                    copied += 1
-                if os.path.exists(dest):
-                    media_file = os.path.join("media", rel)
-        reply_to = by_stanza.get(m["reply_stanza"]) if m["reply_stanza"] else None
-        db.execute(
-            "INSERT INTO messages VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-            (m["id"], m["stanza"], m["ts"], m["sender"], m["sender_jid"],
-             m["from_me"], m["kind"], m["text"], m["caption"], m["link_url"],
-             m["media_path"], media_file, m["media_size"], m["starred"],
-             reply_to, m["reply_stanza"], m["reply_sender"], m["reply_text"]))
-        body = " ".join(x for x in (m["text"], m["caption"], m["link_url"]) if x)
-        if body:
-            db.execute("INSERT INTO messages_fts(rowid, body, sender) VALUES (?,?,?)",
-                       (m["id"], body, m["sender"] or ""))
-    db.executemany("INSERT INTO members VALUES (?)", [(n,) for n in data["members"]])
-    meta = {
-        "schema_version": SCHEMA_VERSION, "jid": data["jid"],
-        "subject": data["subject"], "synced_at": int(time.time()),
-        "message_count": len(data["messages"]),
-    }
-    db.executemany("INSERT INTO meta VALUES (?,?)",
-                   [(k, str(v)) for k, v in meta.items()])
-    db.commit()
-    db.close()
-    os.replace(tmp, final)
+    fd, tmp = tempfile.mkstemp(prefix=".group-", dir=out_dir)
+    os.close(fd)
+    try:
+        db = sqlite3.connect(tmp)
+        try:
+            db.executescript(OUT_SCHEMA)
+            by_stanza = {m["stanza"]: m["id"] for m in data["messages"] if m["stanza"]}
+            copied = 0
+            for m in data["messages"]:
+                media_file, count = copy_group_media(wa_root, out_dir, data["jid"],
+                                                     m["media_path"], copy_media)
+                copied += count
+                reply_to = by_stanza.get(m["reply_stanza"]) if m["reply_stanza"] else None
+                db.execute(
+                    "INSERT INTO messages VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (m["id"], m["stanza"], m["ts"], m["sender"], m["sender_jid"],
+                     m["from_me"], m["kind"], m["text"], m["caption"], m["link_url"],
+                     m["media_path"], media_file, m["media_size"], m["starred"],
+                     reply_to, m["reply_stanza"], m["reply_sender"], m["reply_text"]))
+                body = " ".join(x for x in (m["text"], m["caption"], m["link_url"]) if x)
+                if body:
+                    db.execute("INSERT INTO messages_fts(rowid, body, sender) VALUES (?,?,?)",
+                               (m["id"], body, m["sender"] or ""))
+            db.executemany("INSERT INTO members VALUES (?)", [(n,) for n in data["members"]])
+            meta = {
+                "schema_version": SCHEMA_VERSION, "jid": data["jid"],
+                "subject": data["subject"], "synced_at": int(time.time()),
+                "message_count": len(data["messages"]),
+            }
+            db.executemany("INSERT INTO meta VALUES (?,?)",
+                           [(k, str(v)) for k, v in meta.items()])
+            db.commit()
+        finally:
+            db.close()
+        os.replace(tmp, final)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
     return {"messages": len(data["messages"]), "media_copied": copied}
 
 
@@ -344,7 +412,7 @@ def load_config(path=None, inline=None):
     for g in cfg["groups"]:
         if not re.fullmatch(r"[a-z0-9][a-z0-9-]*", g["slug"]):
             raise ValueError(f"bad slug {g['slug']!r}")
-        if not g["jid"].endswith("@g.us"):
+        if not re.fullmatch(r"[0-9]+(?:-[0-9]+)?@g\.us", g["jid"]):
             raise ValueError(f"{g['jid']} is not a group JID")
     return cfg
 

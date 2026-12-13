@@ -113,6 +113,13 @@ class WagTest(unittest.TestCase):
                 for needle in (SECRET.encode(), b"Mallory", b"Decoy Chat", b"secret", DECOY.encode()):
                     self.assertNotIn(needle, data, f"{needle!r} leaked into {fn}")
 
+    def test_snapshot_and_attachments_are_owner_only(self):
+        group = os.path.join(self.out, "test")
+        self.assertEqual(os.stat(group).st_mode & 0o777, 0o700)
+        for path in (os.path.join(group, "group.sqlite"),
+                     os.path.join(group, "media", "a", "pic.jpg")):
+            self.assertEqual(os.stat(path).st_mode & 0o777, 0o600)
+
     def test_only_group_media_copied(self):
         files = [f for _, _, fs in os.walk(os.path.join(self.out, "test", "media")) for f in fs]
         self.assertEqual(files, ["pic.jpg"])
